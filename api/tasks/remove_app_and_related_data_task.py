@@ -3,7 +3,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Protocol
 
 import click
 import sqlalchemy as sa
@@ -345,6 +345,29 @@ def default_app_cleanup_steps() -> AppCleanupSteps:
         cleanup_uploads=cleanup_app_uploads,
         delete_end_users=_delete_end_users,
     )
+
+
+class _ArchiveObjectStore(Protocol):
+    """List and delete archived workflow-run objects.
+
+    Preconditions: ``prefix`` and ``key`` are archive object keys. Postcondition:
+    ``list_objects`` returns the matching keys, and ``delete_object`` removes
+    that key or raises.
+    """
+
+    def list_objects(self, prefix: str) -> list[str]: ...
+
+    def delete_object(self, key: str) -> None: ...
+
+
+class _ObjectDeleter(Protocol):
+    """Delete one stored object by key.
+
+    Preconditions: ``key`` identifies an object. Postcondition: the object is
+    absent, or the call raises.
+    """
+
+    def delete(self, key: str) -> None: ...
 
 
 @shared_task(queue="app_deletion", bind=True, max_retries=3)
@@ -816,7 +839,17 @@ def _delete_app_workflow_archive_logs(tenant_id: str, app_id: str, *, session_ma
     )
 
 
-def _delete_archived_workflow_run_files(tenant_id: str, app_id: str, *, archive_storage: Any | None = None) -> None:
+def _delete_archived_workflow_run_files(
+    tenant_id: str,
+    app_id: str,
+    *,
+    archive_storage: _ArchiveObjectStore | None = None,
+) -> None:
+    """Delete archived workflow-run objects for one app.
+
+    ``archive_storage`` None means the configured archive client. A caller
+    passes a store to delete through that store instead.
+    """
     prefix = f"{tenant_id}/app_id={app_id}/"
     if archive_storage is None:
         try:
@@ -876,7 +909,7 @@ def _delete_conversation_variables(*, app_id: str):
         logger.info(click.style(f"Deleted conversation variables for app {app_id}", fg="green"))
 
 
-def _delete_app_messages(tenant_id: str, app_id: str, *, session_maker: sessionmaker[Session]):
+def _delete_app_messages(tenant_id: str, app_id: str, *, session_maker: sessionmaker[Session]) -> None:
     def del_message(session: Session, message_id: str):
         session.execute(
             delete(MessageFeedback)
@@ -1087,9 +1120,12 @@ def _delete_draft_variable_offload_data(
     file_ids: list[str],
     *,
     session_maker: sessionmaker[Session],
-    object_storage: Any | None = None,
+    object_storage: _ObjectDeleter | None = None,
 ) -> int:
     """Delete exclusively owned draft-variable offload files and their metadata.
+
+    ``object_storage`` None means the process-wide storage client. A caller
+    passes a deleter to remove blobs through that client instead.
 
     ``DraftVariableSaver`` creates a fresh UploadFile for every offload record;
     no production path attaches those uploads to another owner. Keep both rows
@@ -1240,7 +1276,7 @@ def _delete_workflow_trigger_logs(tenant_id: str, app_id: str, *, session_maker:
 
 def _delete_records(
     query_sql: str,
-    params: dict[str, Any],
+    params: dict[str, str],
     delete_func: Callable[[Session, str], None],
     name: str,
     *,
